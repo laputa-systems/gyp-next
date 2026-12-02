@@ -2,12 +2,15 @@
 
 """Integration test"""
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 import gyp
 
@@ -74,6 +77,65 @@ class TestGypUnix(unittest.TestCase):
         assert rc == 0
 
         assert_file(self, "out/test.target.mk", "make/test.target.mk")
+
+    def test_make_multi_output_rebuild(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "input").write_text("first")
+            outputs = ["one", "two"]
+            (root / "pair.py").write_text(
+                "from pathlib import Path\n"
+                "import sys\n"
+                "with Path('runs').open('a') as counter:\n"
+                "    counter.write('x')\n"
+                "for name in ('one', 'two'):\n"
+                "    Path(name).write_text(Path('input').read_text() + sys.argv[1])\n"
+                "if Path('fail-once').exists():\n"
+                "    Path('fail-once').unlink()\n"
+                "    sys.exit(1)\n"
+            )
+            action = [sys.executable, "pair.py", "v1"]
+            pair = {
+                "action_name": "pair",
+                "inputs": ["input", "pair.py"],
+                "outputs": outputs,
+                "action": action,
+            }
+            target = {"target_name": "generate", "type": "none", "actions": [pair]}
+            spec = {"targets": [target]}
+            project = root / "multi.gyp"
+
+            def configure():
+                project.write_text(json.dumps(spec))
+                result = gyp.main(["-f", "make", "--depth", str(root), str(project)])
+                self.assertEqual(result, 0)
+
+            make = ["make", "-j4", "generate"]
+
+            def build(expected, count):
+                subprocess.run(make, cwd=root, check=True, timeout=30)
+                contents = [(root / name).read_text() for name in outputs]
+                self.assertEqual(contents, [expected] * 2)
+                self.assertEqual((root / "runs").read_text(), "x" * count)
+
+            configure()
+            build("firstv1", 1)
+            build("firstv1", 1)
+            (root / "two").unlink()
+            build("firstv1", 2)
+            for path in root.rglob("*"):
+                if path.is_file():
+                    os.utime(path, (1000000000, 1000000000))
+            (root / "input").write_text("second")
+            build("secondv1", 3)
+            action[-1] = "v2"
+            configure()
+            build("secondv2", 4)
+            (root / "fail-once").touch()
+            (root / "one").unlink()
+            failed = subprocess.run(make, cwd=root, timeout=30, check=False)
+            self.assertNotEqual(failed.returncode, 0)
+            build("secondv2", 6)
 
     def test_cmake(self) -> None:
         rc = gyp.main(["-f", "cmake", "--depth", fixture_dir, gyp_file])
